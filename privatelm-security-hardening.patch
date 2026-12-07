@@ -1,0 +1,1068 @@
+From c1eca3c697ba8790276defddf8fd270b465c539a Mon Sep 17 00:00:00 2001
+From: PrivateLM security patch <noreply@anthropic.com>
+Date: Thu, 5 Nov 2026 20:43:57 -0800
+Subject: [PATCH] Security hardening: opt-in crash reports, encrypted storage,
+ cluster peer pairing, verified updates
+
+- Crashlytics is off by default with a Settings toggle; native auto-collection disabled on Android and iOS
+- Hive boxes encrypted with AES-256, key in Android Keystore / iOS Keychain; plaintext data migrated then deleted
+- Android cloud backup and device transfer disabled for app data
+- Cluster worker RPC accepts only private-network peers and locks to the first master
+- In-app updates verified against GitHub's SHA-256 asset digest and repo download URL
+- Local API server requires a key by default
+- Removed boot auto-launch, all-files access, unused ExecutionService, firebase_messaging and flutter_inappwebview
+- Size limits for PDF/DOCX extraction (zip-bomb protection)
+- iOS cleartext HTTP limited to local networks
+- README privacy table
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_011Wy98dEidcxJhuWS8BrSQH
+---
+ .github/workflows/build-hardened-apk.yml      | 72 ++++++++++++++++
+ README.md                                     | 16 +++-
+ android/app/src/main/AndroidManifest.xml      | 33 ++++----
+ .../com/orailnoor/privatelm/BootReceiver.kt   | 19 -----
+ .../main/res/xml/data_extraction_rules.xml    | 19 +++++
+ ios/Runner/Info.plist                         |  5 +-
+ lib/controllers/server_controller.dart        |  2 +-
+ lib/controllers/settings_controller.dart      | 15 ++++
+ lib/core/constants.dart                       |  2 +
+ lib/services/crash_reporting_service.dart     | 55 ++++++++++++-
+ lib/services/document_extractor_service.dart  | 22 ++++-
+ lib/services/execution_service.dart           | 82 -------------------
+ lib/services/hive_service.dart                | 70 +++++++++++++++-
+ lib/services/update_service.dart              | 46 ++++++++++-
+ lib/views/cluster_view.dart                   |  8 ++
+ lib/views/settings_view.dart                  | 13 +++
+ .../ggml/src/ggml-rpc/privatelm_peer_filter.h | 60 ++++++++++++++
+ .../llama.cpp/ggml/src/ggml-rpc/transport.cpp | 22 +++--
+ .../ggml/src/ggml-rpc/ggml-rpc.cpp            | 15 ++++
+ .../ggml/src/ggml-rpc/privatelm_peer_filter.h | 60 ++++++++++++++
+ pubspec.yaml                                  |  4 +-
+ 21 files changed, 500 insertions(+), 140 deletions(-)
+ create mode 100644 .github/workflows/build-hardened-apk.yml
+ delete mode 100644 android/app/src/main/kotlin/com/orailnoor/privatelm/BootReceiver.kt
+ create mode 100644 android/app/src/main/res/xml/data_extraction_rules.xml
+ delete mode 100644 lib/services/execution_service.dart
+ create mode 100644 local_plugins/llama_flutter_android/android/src/main/cpp/llama.cpp/ggml/src/ggml-rpc/privatelm_peer_filter.h
+ create mode 100644 local_plugins/llama_flutter_android/ios/llama_cpp_src/ggml/src/ggml-rpc/privatelm_peer_filter.h
+
+diff --git a/.github/workflows/build-hardened-apk.yml b/.github/workflows/build-hardened-apk.yml
+new file mode 100644
+index 0000000..38c4326
+--- /dev/null
++++ b/.github/workflows/build-hardened-apk.yml
+@@ -0,0 +1,72 @@
++# Builds the security-hardened PrivateLM APKs on GitHub's servers.
++# Run it from the Actions tab ("Build hardened APK" -> "Run workflow").
++#
++# Signing: if the repository secrets ANDROID_KEYSTORE_BASE64,
++# ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS and ANDROID_KEY_PASSWORD are
++# set, the APK is signed with that key (needed to install future builds as
++# updates). Otherwise it falls back to a throwaway debug key: fine for
++# personal sideloading, but each new build must be installed fresh.
++name: Build hardened APK
++
++on:
++  workflow_dispatch:
++
++permissions:
++  contents: read
++
++jobs:
++  build:
++    runs-on: ubuntu-latest
++    timeout-minutes: 90
++    steps:
++      - uses: actions/checkout@v4
++
++      - uses: actions/setup-java@v4
++        with:
++          distribution: temurin
++          java-version: "17"
++
++      - uses: subosito/flutter-action@v2
++        with:
++          channel: stable
++          cache: true
++
++      - name: Configure release signing (optional)
++        env:
++          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
++          STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
++          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
++          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
++        run: |
++          if [ -n "$KEYSTORE_B64" ]; then
++            echo "$KEYSTORE_B64" | base64 -d > android/app/release.jks
++            {
++              echo "storeFile=release.jks"
++              echo "storePassword=$STORE_PASSWORD"
++              echo "keyAlias=$KEY_ALIAS"
++              echo "keyPassword=$KEY_PASSWORD"
++            } > android/key.properties
++            echo "Signing with the repository's release key."
++          else
++            echo "PRIVATELM_ALLOW_DEBUG_RELEASE_SIGNING=true" >> "$GITHUB_ENV"
++            echo "::warning::No signing secrets set; using a debug key."
++          fi
++
++      - run: flutter pub get
++
++      - name: Build APKs
++        run: >
++          flutter build apk --release --split-per-abi
++          --target-platform android-arm64,android-arm
++
++      - name: Checksums
++        working-directory: build/app/outputs/flutter-apk
++        run: sha256sum *-release.apk | tee SHA256SUMS.txt
++
++      - uses: actions/upload-artifact@v4
++        with:
++          name: privatelm-hardened-apk
++          path: |
++            build/app/outputs/flutter-apk/*-release.apk
++            build/app/outputs/flutter-apk/SHA256SUMS.txt
++          retention-days: 30
+diff --git a/README.md b/README.md
+index b68a1a8..fd765b4 100644
+--- a/README.md
++++ b/README.md
+@@ -17,7 +17,7 @@ _Generated on pixel 6 with 20 step_
+ - **Local Inference on Android** — Download and run GGUF models directly on your phone using GPU-accelerated inference (Vulkan). No internet required after download.
+ - **Cloud API Fallback** — Seamlessly switch to OpenAI, Anthropic, Google Gemini, or Kimi (Moonshot AI) when you need more power or are on unsupported platforms.
+ - **Multimodal Chat** — Send text and images in conversations. Vision support works with both local models (Qwen2-VL) and cloud providers.
+-- **Persistent Sessions** — All chats and settings are stored locally via Hive. Nothing leaves your device unless you explicitly choose cloud mode.
++- **Persistent Sessions** — All chats and settings are stored locally in AES-256 encrypted Hive boxes (key held in Android Keystore / iOS Keychain) and are excluded from cloud backup. Chat content leaves your device only if you explicitly choose cloud mode.
+ - **Background Services** — Firebase Cloud Messaging integration for push updates and background task handling.
+ - **Smart Auto-Configuration** — On first launch, the app detects your device's RAM and recommends optimal context size and token limits automatically.
+ - **Task Management (in development)** — A task view for structured, multi-step AI workflows is being built. It is not available in the app yet.
+@@ -57,7 +57,7 @@ _Generated on pixel 6 with 20 step_
+ │  │                 │  │  Gemini/Kimi)   │  │             │ │
+ │  └─────────────────┘  └─────────────────┘  └─────────────┘ │
+ │  ┌─────────────────┐  ┌─────────────────┐  ┌─────────────┐ │
+-│  │  HiveService    │  │ DeviceInfoSvc   │  │ExecutionSvc │ │
++│  │  HiveService    │  │ DeviceInfoSvc   │  │ UpdateSvc   │ │
+ │  │  ( persistence) │  │  (RAM/GPU tier) │  │ (bg tasks)  │ │
+ │  └─────────────────┘  └─────────────────┘  └─────────────┘ │
+ └─────────────────────────────────────────────────────────────┘
+@@ -84,7 +84,17 @@ Idle detection (5s) and hard timeouts (180s) keep the UX responsive even on unde
+ - **Google Gemini** — `generateContent` with inline image base64
+ - **Kimi** — OpenAI-compatible endpoint from Moonshot AI
+ 
+-API keys are stored in Hive and never transmitted anywhere except to the provider's endpoint.
++API keys are stored in encrypted Hive and never transmitted anywhere except to the provider's endpoint.
++
++### Privacy and Network Use
++
++| What | Where it goes | When |
++| --- | --- | --- |
++| Prompts and replies | The cloud provider you choose | Cloud mode only |
++| Crash reports (device model, app settings, model names, redacted error logs; never chats or keys) | Google Firebase Crashlytics | Only if you turn on **Settings → Send crash reports** (off by default) |
++| Update check | `api.github.com` | Android, when checking for updates. Downloaded APKs are verified against GitHub's SHA-256 digest before install |
++| Model downloads | `huggingface.co` | When you download a model |
++| Cluster worker | Your local network | Only while worker mode is on. Accepts private-network peers only and locks to the first master that connects |
+ 
+ ### Cross-Platform Abstraction
+ 
+diff --git a/android/app/src/main/AndroidManifest.xml b/android/app/src/main/AndroidManifest.xml
+index de1f799..87df828 100644
+--- a/android/app/src/main/AndroidManifest.xml
++++ b/android/app/src/main/AndroidManifest.xml
+@@ -3,14 +3,16 @@
+ 
+     <!-- Permissions for AI Chat -->
+     <uses-permission android:name="android.permission.INTERNET" />
+-    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+     <uses-permission android:name="android.permission.WAKE_LOCK" />
+-    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />
+-    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" />
+-    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
++    <!-- Legacy storage only on old Android versions; newer versions use the
++         system file picker and MediaStore. All-files access is not requested. -->
++    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"
++        android:maxSdkVersion="32" />
++    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"
++        android:maxSdkVersion="29" />
+     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+     <!-- Microphone for speech-to-text -->
+     <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+@@ -22,7 +24,11 @@
+         android:name="${applicationName}"
+         android:icon="@mipmap/ic_launcher"
+         android:largeHeap="true"
+-        android:extractNativeLibs="true">
++        android:extractNativeLibs="true"
++        android:allowBackup="false"
++        android:fullBackupContent="false"
++        android:dataExtractionRules="@xml/data_extraction_rules"
++        tools:replace="android:allowBackup">
+         <activity
+             android:name=".MainActivity"
+             android:exported="true"
+@@ -52,17 +58,6 @@
+             android:stopWithTask="false"
+             tools:replace="android:exported,android:foregroundServiceType" />
+ 
+-        <!-- Boot receiver to restart after reboot -->
+-        <receiver
+-            android:name=".BootReceiver"
+-            android:enabled="true"
+-            android:exported="true">
+-            <intent-filter>
+-                <action android:name="android.intent.action.BOOT_COMPLETED" />
+-                <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+-            </intent-filter>
+-        </receiver>
+-
+         <provider
+             android:name="androidx.core.content.FileProvider"
+             android:authorities="${applicationId}.fileprovider"
+@@ -76,6 +71,12 @@
+         <meta-data
+             android:name="flutterEmbedding"
+             android:value="2" />
++
++        <!-- Crash reporting is opt-in: no automatic collection until the
++             user enables it in Settings. -->
++        <meta-data
++            android:name="firebase_crashlytics_collection_enabled"
++            android:value="false" />
+     </application>
+ 
+     <queries>
+diff --git a/android/app/src/main/kotlin/com/orailnoor/privatelm/BootReceiver.kt b/android/app/src/main/kotlin/com/orailnoor/privatelm/BootReceiver.kt
+deleted file mode 100644
+index a08b7f8..0000000
+--- a/android/app/src/main/kotlin/com/orailnoor/privatelm/BootReceiver.kt
++++ /dev/null
+@@ -1,19 +0,0 @@
+-package com.orailnoor.privatelm
+-
+-import android.content.BroadcastReceiver
+-import android.content.Context
+-import android.content.Intent
+-
+-class BootReceiver : BroadcastReceiver() {
+-    override fun onReceive(context: Context, intent: Intent) {
+-        if (intent.action == Intent.ACTION_BOOT_COMPLETED ||
+-            intent.action == "android.intent.action.QUICKBOOT_POWERON") {
+-            val launchIntent = context.packageManager
+-                .getLaunchIntentForPackage(context.packageName)
+-            launchIntent?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+-            if (launchIntent != null) {
+-                context.startActivity(launchIntent)
+-            }
+-        }
+-    }
+-}
+diff --git a/android/app/src/main/res/xml/data_extraction_rules.xml b/android/app/src/main/res/xml/data_extraction_rules.xml
+new file mode 100644
+index 0000000..1bcf37f
+--- /dev/null
++++ b/android/app/src/main/res/xml/data_extraction_rules.xml
+@@ -0,0 +1,19 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- Security: chats, settings and API keys never leave the device through
++     cloud backup or device-to-device transfer. -->
++<data-extraction-rules>
++    <cloud-backup>
++        <exclude domain="root" />
++        <exclude domain="file" />
++        <exclude domain="database" />
++        <exclude domain="sharedpref" />
++        <exclude domain="external" />
++    </cloud-backup>
++    <device-transfer>
++        <exclude domain="root" />
++        <exclude domain="file" />
++        <exclude domain="database" />
++        <exclude domain="sharedpref" />
++        <exclude domain="external" />
++    </device-transfer>
++</data-extraction-rules>
+diff --git a/ios/Runner/Info.plist b/ios/Runner/Info.plist
+index 84656d9..26ea848 100644
+--- a/ios/Runner/Info.plist
++++ b/ios/Runner/Info.plist
+@@ -49,9 +49,12 @@
+ 	<true/>
+ 	<key>NSAppTransportSecurity</key>
+ 	<dict>
+-		<key>NSAllowsArbitraryLoads</key>
++		<!-- Plain HTTP only to local-network hosts (LAN servers, cluster). -->
++		<key>NSAllowsLocalNetworking</key>
+ 		<true/>
+ 	</dict>
++	<key>FirebaseCrashlyticsCollectionEnabled</key>
++	<false/>
+ 	<key>NSPhotoLibraryUsageDescription</key>
+ 	<string>This app requires access to the photo library to select images for analysis.</string>
+ 	<key>NSCameraUsageDescription</key>
+diff --git a/lib/controllers/server_controller.dart b/lib/controllers/server_controller.dart
+index c25cae1..1dac6b0 100644
+--- a/lib/controllers/server_controller.dart
++++ b/lib/controllers/server_controller.dart
+@@ -39,7 +39,7 @@ class ServerController extends GetxController {
+   void onInit() {
+     super.onInit();
+     useApiKey.value =
+-        _hive.getSetting<bool>(AppConstants.keyServerUseApiKey) ?? false;
++        _hive.getSetting<bool>(AppConstants.keyServerUseApiKey) ?? true;
+     apiKey.value = _hive.getSetting<String>(AppConstants.keyServerApiKey) ?? '';
+     allowNetwork.value =
+         _hive.getSetting<bool>(AppConstants.keyServerAllowNetwork) ?? false;
+diff --git a/lib/controllers/settings_controller.dart b/lib/controllers/settings_controller.dart
+index 01f2d08..e628b52 100644
+--- a/lib/controllers/settings_controller.dart
++++ b/lib/controllers/settings_controller.dart
+@@ -8,6 +8,7 @@ import 'package:package_info_plus/package_info_plus.dart';
+ import '../core/constants.dart';
+ import '../core/haptics.dart';
+ import '../core/ui.dart';
++import '../services/crash_reporting_service.dart';
+ import '../services/hive_service.dart';
+ import '../services/app_log_service.dart';
+ import '../services/local_image_service.dart';
+@@ -59,6 +60,7 @@ class SettingsController extends GetxController {
+   final imageGenSize = AppConstants.defaultImageGenSize.obs;
+   final fontScale = AppConstants.defaultFontScale.obs;
+   final hapticsEnabled = true.obs;
++  final crashReportingEnabled = false.obs;
+   final appVersion = ''.obs;
+ 
+   // Persistent text controllers for settings fields
+@@ -239,6 +241,10 @@ class SettingsController extends GetxController {
+             defaultValue: true) ??
+         true;
+     Haptics.enabled = hapticsEnabled.value;
++    crashReportingEnabled.value = _hive.getSetting<bool>(
++            AppConstants.keyCrashReportingEnabled,
++            defaultValue: false) ??
++        false;
+ 
+     // Sync controllers with loaded values
+     openaiKeyController.text = openaiKey.value;
+@@ -792,6 +798,15 @@ class SettingsController extends GetxController {
+     await _hive.setSetting(AppConstants.keyHapticsEnabled, value);
+   }
+ 
++  Future<void> setCrashReportingEnabled(bool value) async {
++    crashReportingEnabled.value = value;
++    if (Get.isRegistered<CrashReportingService>()) {
++      await Get.find<CrashReportingService>().setUserEnabled(value);
++    } else {
++      await _hive.setSetting(AppConstants.keyCrashReportingEnabled, value);
++    }
++  }
++
+   Future<void> setFontScale(double value) async {
+     final clamped = value.clamp(0.8, 1.4);
+     fontScale.value = clamped;
+diff --git a/lib/core/constants.dart b/lib/core/constants.dart
+index 4cb8e2a..9fff044 100644
+--- a/lib/core/constants.dart
++++ b/lib/core/constants.dart
+@@ -54,6 +54,8 @@ class AppConstants {
+   static const String keyMaxTokens = 'max_tokens';
+   static const String keyContextSize = 'context_size';
+   static const String keyHapticsEnabled = 'haptics_enabled';
++  /// Opt-in: crash reports are only sent to Firebase Crashlytics when true.
++  static const String keyCrashReportingEnabled = 'crash_reporting_enabled';
+   static const String keyAutoUpdateCheck = 'auto_update_check';
+   static const String keyLastUpdateCheck = 'last_update_check';
+   static const String keyLastUpdatePrompt = 'last_update_prompt';
+diff --git a/lib/services/crash_reporting_service.dart b/lib/services/crash_reporting_service.dart
+index 48b1aa8..81f2f30 100644
+--- a/lib/services/crash_reporting_service.dart
++++ b/lib/services/crash_reporting_service.dart
+@@ -9,10 +9,12 @@ import 'package:package_info_plus/package_info_plus.dart';
+ 
+ import '../controllers/chat_controller.dart';
+ import '../controllers/settings_controller.dart';
++import '../core/constants.dart';
+ import '../core/redact.dart';
+ import '../ffi/sd_ffi_bindings.dart';
+ import 'app_log_service.dart';
+ import 'device_info_service.dart';
++import 'hive_service.dart';
+ import 'inference_service.dart';
+ import 'local_image_service.dart';
+ 
+@@ -33,10 +35,20 @@ class CrashReportingService extends GetxService {
+       if (Platform.isAndroid) {
+         _androidInfo = await DeviceInfoPlugin().androidInfo;
+       }
+-      await FirebaseCrashlytics.instance.setCrashlyticsCollectionEnabled(true);
+-      _enabled = true;
+-      await updateContext(reason: 'startup');
+-      log('Crash reporting initialized');
++      // Crash reporting is opt-in. Nothing is collected or sent unless the
++      // user has turned it on in Settings (the manifest also disables
++      // automatic native collection until then).
++      final optedIn = _userOptedIn();
++      await FirebaseCrashlytics.instance
++          .setCrashlyticsCollectionEnabled(optedIn);
++      if (!optedIn) {
++        await FirebaseCrashlytics.instance.deleteUnsentReports();
++      }
++      _enabled = optedIn;
++      if (_enabled) {
++        await updateContext(reason: 'startup');
++        log('Crash reporting initialized');
++      }
+     } catch (e) {
+       _enabled = false;
+       // Firebase config is intentionally allowed to be absent in local/dev builds.
+@@ -47,6 +59,41 @@ class CrashReportingService extends GetxService {
+     return this;
+   }
+ 
++  static bool _userOptedIn() {
++    try {
++      if (!Get.isRegistered<HiveService>()) return false;
++      return Get.find<HiveService>().getSetting<bool>(
++              AppConstants.keyCrashReportingEnabled,
++              defaultValue: false) ??
++          false;
++    } catch (_) {
++      return false;
++    }
++  }
++
++  /// Turns crash reporting on or off at runtime and persists the choice.
++  Future<void> setUserEnabled(bool value) async {
++    if (Get.isRegistered<HiveService>()) {
++      await Get.find<HiveService>()
++          .setSetting(AppConstants.keyCrashReportingEnabled, value);
++    }
++    try {
++      if (Firebase.apps.isEmpty) {
++        if (!value) return;
++        await Firebase.initializeApp();
++      }
++      await FirebaseCrashlytics.instance.setCrashlyticsCollectionEnabled(value);
++      if (!value) {
++        await FirebaseCrashlytics.instance.deleteUnsentReports();
++      }
++      _enabled = value;
++    } catch (e) {
++      _enabled = false;
++      // ignore: avoid_print
++      print('[CrashReporting] Toggle failed: $e');
++    }
++  }
++
+   Future<void> recordFlutterFatal(FlutterErrorDetails details) async {
+     if (!_enabled) return;
+     await updateContext(reason: 'flutter_fatal');
+diff --git a/lib/services/document_extractor_service.dart b/lib/services/document_extractor_service.dart
+index eb8d053..36c4821 100644
+--- a/lib/services/document_extractor_service.dart
++++ b/lib/services/document_extractor_service.dart
+@@ -1,6 +1,7 @@
+ // ignore_for_file: depend_on_referenced_packages
+ import 'dart:convert';
+ import 'dart:io';
++import 'dart:typed_data';
+ import 'package:archive/archive.dart';
+ import 'package:xml/xml.dart';
+ import 'package:syncfusion_flutter_pdf/pdf.dart';
+@@ -38,9 +39,22 @@ class DocumentExtractorService {
+     }
+   }
+ 
++  /// Security limits: refuse oversized inputs and "zip bombs" (tiny files
++  /// that expand to gigabytes) instead of exhausting memory.
++  static const int _maxFileBytes = 50 * 1024 * 1024;
++  static const int _maxDocxXmlBytes = 64 * 1024 * 1024;
++
++  static Future<Uint8List> _readLimited(String path) async {
++    final file = File(path);
++    if (await file.length() > _maxFileBytes) {
++      throw Exception('File is too large (limit 50 MB).');
++    }
++    return file.readAsBytes();
++  }
++
+   /// Extract text from a PDF file using Syncfusion PDF.
+   static Future<String> _extractPdf(String path) async {
+-    final bytes = await File(path).readAsBytes();
++    final bytes = await _readLimited(path);
+     final document = PdfDocument(inputBytes: bytes);
+     try {
+       final extractor = PdfTextExtractor(document);
+@@ -52,13 +66,17 @@ class DocumentExtractorService {
+ 
+   /// Extract text from a DOCX file using pure Dart (archive + xml).
+   static Future<String> _extractDocx(String path) async {
+-    final bytes = await File(path).readAsBytes();
++    final bytes = await _readLimited(path);
+     final archive = ZipDecoder().decodeBytes(bytes);
+ 
+     final documentFile = archive.files.firstWhere(
+       (f) => f.name == 'word/document.xml',
+       orElse: () => throw Exception('Invalid DOCX: word/document.xml not found'),
+     );
++    // Check the declared size before decompressing.
++    if (documentFile.size > _maxDocxXmlBytes) {
++      throw Exception('DOCX content is too large to read.');
++    }
+ 
+     final xmlString = utf8.decode(documentFile.content as List<int>);
+     final document = XmlDocument.parse(xmlString);
+diff --git a/lib/services/execution_service.dart b/lib/services/execution_service.dart
+deleted file mode 100644
+index 604655b..0000000
+--- a/lib/services/execution_service.dart
++++ /dev/null
+@@ -1,82 +0,0 @@
+-import 'package:get/get.dart';
+-
+-/// Parses LLM output for CMD: tags and executes commands.
+-class ExecutionService extends GetxService {
+-
+-  /// Parse raw LLM output. Returns a result map:
+-  /// { 'type': 'cmd'|'msg', 'display': String, 'cmdResult': String? }
+-  Future<Map<String, String>> processOutput(String rawOutput) async {
+-    final trimmed = rawOutput.trim();
+-
+-    // Extract ONLY the first line for CMD: detection.
+-    // The model must output CMD: as the very first thing on the first line.
+-    final firstLine = trimmed.split('\n').first.trim();
+-
+-    // Strict match: first line must be EXACTLY "CMD: <command>" with nothing else
+-    final cmdMatch = RegExp(r'^CMD:\s*(.+)$').firstMatch(firstLine);
+-
+-    if (cmdMatch != null && _isValidCommand(cmdMatch.group(1)!.trim())) {
+-      final command = cmdMatch.group(1)!.trim();
+-
+-      // Only take the command part (first line), ignore any rambling after
+-      if (command.isEmpty) {
+-        return {
+-          'type': 'msg',
+-          'display': 'Received empty command.',
+-        };
+-      }
+-
+-      // Execute the command
+-      final result = await _runCommand(command);
+-
+-      return {
+-        'type': 'cmd',
+-        'command': command,
+-        'display': '⚡ Executed: `$command`',
+-        'cmdResult': result,
+-      };
+-    }
+-
+-    // Otherwise treat as MSG:
+-    String display = trimmed;
+-    if (display.startsWith('MSG:')) {
+-      display = display.substring(4).trim();
+-    }
+-
+-    return {
+-      'type': 'msg',
+-      'display': display,
+-    };
+-  }
+-
+-  /// Validate that a command looks like a real ADB shell command,
+-  /// not hallucinated garbage from the model.
+-  bool _isValidCommand(String cmd) {
+-    if (cmd.isEmpty) return false;
+-    // Must not contain markdown, code blocks, or multiple lines
+-    if (cmd.contains('```') || cmd.contains('"""')) return false;
+-    // Must start with a known command prefix or look like a shell command
+-    final validPrefixes = [
+-      'am ', 'pm ', 'svc ', 'cmd ', 'input ', 'settings ',
+-      'monkey ', 'screencap ', 'dumpsys ', 'getprop ', 'setprop ',
+-      'wm ', 'content ', 'bmgr ', 'appops ', 'service ',
+-      'kill ', 'ps ', 'ls ', 'cat ', 'echo ', 'rm ', 'cp ', 'mv ',
+-      'chmod ', 'chown ', 'mkdir ', 'touch ', 'grep ', 'find ',
+-      'reboot', 'logcat', 'top', 'df ', 'mount ',
+-    ];
+-    final lower = cmd.toLowerCase();
+-    return validPrefixes.any((p) => lower.startsWith(p));
+-  }
+-
+-  /// Directly execute a command string (for task steps).
+-  Future<String> executeCommand(String command) async {
+-    return await _runCommand(command);
+-  }
+-
+-  /// Run a command. Override this to integrate with a command executor.
+-  Future<String> _runCommand(String command) async {
+-    // Command execution is currently disabled.
+-    // To enable, integrate with a shell/process executor.
+-    return 'Command execution is not available. Command: $command';
+-  }
+-}
+diff --git a/lib/services/hive_service.dart b/lib/services/hive_service.dart
+index 548ba2c..23c8203 100644
+--- a/lib/services/hive_service.dart
++++ b/lib/services/hive_service.dart
+@@ -1,3 +1,6 @@
++import 'dart:convert';
++
++import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+ import 'package:get/get.dart';
+ import 'package:hive_flutter/hive_flutter.dart';
+ import '../core/constants.dart';
+@@ -14,10 +17,30 @@ class HiveService extends GetxService {
+   Box get settingsBox => _settingsBox;
+ 
+   Future<HiveService> init() async {
+-    _sessionsBox = await Hive.openBox(AppConstants.chatSessionsBox);
+-    _messagesBox = await Hive.openBox(AppConstants.chatMessagesBox);
+-    _tasksBox = await Hive.openBox(AppConstants.tasksBox);
+-    _settingsBox = await Hive.openBox(AppConstants.settingsBox);
++    // Security: every box is encrypted with AES-256. The key lives in the
++    // platform keystore (Android Keystore / iOS Keychain) via
++    // flutter_secure_storage, never in the app's normal data files.
++    final (key, isNewKey) = await _encryptionKey();
++    final cipher = HiveAesCipher(key);
++    const names = [
++      AppConstants.chatSessionsBox,
++      AppConstants.chatMessagesBox,
++      AppConstants.tasksBox,
++      AppConstants.settingsBox,
++    ];
++    final boxes = <String, Box>{};
++    for (final name in names) {
++      // A brand-new key can't read boxes encrypted under a lost one (e.g.
++      // the keystore was reset); start those boxes fresh instead of failing.
++      if (isNewKey && await Hive.boxExists(_encName(name))) {
++        await Hive.deleteBoxFromDisk(_encName(name));
++      }
++      boxes[name] = await _openEncrypted(name, cipher);
++    }
++    _sessionsBox = boxes[AppConstants.chatSessionsBox]!;
++    _messagesBox = boxes[AppConstants.chatMessagesBox]!;
++    _tasksBox = boxes[AppConstants.tasksBox]!;
++    _settingsBox = boxes[AppConstants.settingsBox]!;
+     // Preserve current local-server settings and purge obsolete provider data.
+     // Any new server_* setting must be added here or it is wiped on launch.
+     const currentServerKeys = {
+@@ -33,6 +56,45 @@ class HiveService extends GetxService {
+     return this;
+   }
+ 
++  static const _secure = FlutterSecureStorage(
++    aOptions: AndroidOptions(encryptedSharedPreferences: true),
++  );
++  static const _keyName = 'hive_encryption_key_v1';
++
++  /// Returns the 256-bit box key (creating and storing it on first launch)
++  /// and whether it was just created.
++  Future<(List<int>, bool)> _encryptionKey() async {
++    final stored = await _secure.read(key: _keyName);
++    if (stored != null) {
++      final key = base64Url.decode(stored);
++      if (key.length == 32) return (key, false);
++    }
++    final key = Hive.generateSecureKey();
++    await _secure.write(key: _keyName, value: base64Url.encode(key));
++    return (key, true);
++  }
++
++  /// Encrypted boxes use their own file names, so a plaintext box from an
++  /// older version is never opened with the cipher (which Hive would treat
++  /// as corruption).
++  static String _encName(String name) => '${name}_enc';
++
++  /// Opens the encrypted box. If a plaintext box from an older version is
++  /// still on disk, its entries are copied in first and only then is the
++  /// plaintext file deleted; if the app is killed midway, the copy simply
++  /// runs again on the next launch.
++  Future<Box> _openEncrypted(String name, HiveAesCipher cipher) async {
++    final box = await Hive.openBox(_encName(name), encryptionCipher: cipher);
++    if (await Hive.boxExists(name)) {
++      final plain = await Hive.openBox(name);
++      if (plain.isNotEmpty) await box.putAll(plain.toMap());
++      await box.flush();
++      await plain.deleteFromDisk();
++      await box.compact();
++    }
++    return box;
++  }
++
+   // ─── Settings helpers ───────────────────────────
+ 
+   T? getSetting<T>(String key, {T? defaultValue}) {
+diff --git a/lib/services/update_service.dart b/lib/services/update_service.dart
+index 2e60cc0..9ccf24e 100644
+--- a/lib/services/update_service.dart
++++ b/lib/services/update_service.dart
+@@ -2,7 +2,9 @@ import 'dart:async';
+ import 'dart:convert';
+ import 'dart:ffi' show Abi;
+ import 'dart:io';
++import 'dart:isolate';
+ 
++import 'package:crypto/crypto.dart';
+ import 'package:flutter/foundation.dart' show kIsWeb, debugPrint;
+ import 'package:flutter/services.dart';
+ import 'package:flutter/widgets.dart';
+@@ -27,6 +29,10 @@ class AppRelease {
+   final String? apkUrl;
+   final int apkSize;
+ 
++  /// SHA-256 of the APK as published by GitHub (`assets[].digest`). The
++  /// download is refused if it doesn't match, or if GitHub didn't supply it.
++  final String? apkSha256;
++
+   const AppRelease({
+     required this.version,
+     required this.name,
+@@ -36,6 +42,7 @@ class AppRelease {
+     this.apkName,
+     this.apkUrl,
+     this.apkSize = 0,
++    this.apkSha256,
+   });
+ }
+ 
+@@ -184,11 +191,29 @@ class UpdateService extends GetxService with WidgetsBindingObserver {
+       pageUrl: json['html_url'] as String? ?? '',
+       publishedAt: DateTime.tryParse(json['published_at'] as String? ?? ''),
+       apkName: asset?['name'] as String?,
+-      apkUrl: asset?['browser_download_url'] as String?,
++      apkUrl: _trustedUrl(asset?['browser_download_url'] as String?),
+       apkSize: (asset?['size'] as num?)?.toInt() ?? 0,
++      apkSha256: _sha256From(asset?['digest'] as String?),
+     );
+   }
+ 
++  /// Only APKs served from this repository's own release downloads.
++  static String? _trustedUrl(String? url) {
++    if (url == null) return null;
++    final prefix =
++        'https://github.com/${AppConstants.githubRepo}/releases/download/';
++    return url.startsWith(prefix) ? url : null;
++  }
++
++  static String? _sha256From(String? digest) {
++    if (digest == null || !digest.startsWith('sha256:')) return null;
++    final hex = digest.substring(7).toLowerCase();
++    return RegExp(r'^[0-9a-f]{64}$').hasMatch(hex) ? hex : null;
++  }
++
++  static Future<String> _fileSha256(String path) => Isolate.run(() async =>
++      (await sha256.bind(File(path).openRead()).first).toString());
++
+   static String _abiTag() {
+     switch (Abi.current()) {
+       case Abi.androidArm64:
+@@ -302,6 +327,25 @@ class UpdateService extends GetxService with WidgetsBindingObserver {
+ 
+   Future<void> _install(String path) async {
+     state.value = UpdateState.installing;
++    // Security: verify the downloaded APK against GitHub's published SHA-256
++    // before handing it to the installer.
++    final expected = availableUpdate.value?.apkSha256;
++    if (expected == null) {
++      return _fail('This update can\'t be verified. Download it from the '
++          'GitHub releases page instead.');
++    }
++    try {
++      final actual = await _fileSha256(path);
++      if (actual != expected) {
++        try {
++          await File(path).delete();
++        } catch (_) {}
++        return _fail('The downloaded update failed its integrity check and '
++            'was deleted.');
++      }
++    } catch (e) {
++      return _fail('Couldn\'t verify the downloaded update.');
++    }
+     try {
+       final result =
+           await _channel.invokeMethod<String>('installApk', {'path': path});
+diff --git a/lib/views/cluster_view.dart b/lib/views/cluster_view.dart
+index 3e7b613..d694cdf 100644
+--- a/lib/views/cluster_view.dart
++++ b/lib/views/cluster_view.dart
+@@ -155,6 +155,14 @@ class _ClusterViewState extends State<ClusterView> {
+           Expanded(child: _Stat(label: 'Free memory', value: _gb(s.ramMb))),
+           Expanded(child: _Stat(label: 'Memory speed', value: '${s.bandwidth.toStringAsFixed(1)} GB/s')),
+         ]),
++        const SizedBox(height: 16),
++        Text(
++          'Use only on your own Wi-Fi. This phone serves only the first '
++          'master that connects from a private network address; stop the '
++          'worker to pair a different master.',
++          style: t.caption,
++          textAlign: TextAlign.center,
++        ),
+       ]);
+     }
+ 
+diff --git a/lib/views/settings_view.dart b/lib/views/settings_view.dart
+index 6d1d09f..0d49142 100644
+--- a/lib/views/settings_view.dart
++++ b/lib/views/settings_view.dart
+@@ -54,6 +54,19 @@ class SettingsView extends GetView<SettingsController> {
+                 onTap: () => controller
+                     .setHapticsEnabled(!controller.hapticsEnabled.value),
+               ),
++              AppRow(
++                icon: Icons.bug_report_outlined,
++                title: 'Send crash reports',
++                subtitle: 'Shares device model, app settings and error logs '
++                    '(never chats or keys) with the developer via Google '
++                    'Firebase. Off by default.',
++                trailing: Switch(
++                  value: controller.crashReportingEnabled.value,
++                  onChanged: controller.setCrashReportingEnabled,
++                ),
++                onTap: () => controller.setCrashReportingEnabled(
++                    !controller.crashReportingEnabled.value),
++              ),
+             ]),
+             const SectionHeader('Chat'),
+             AppGroup(dividerIndent: 60, children: [
+diff --git a/local_plugins/llama_flutter_android/android/src/main/cpp/llama.cpp/ggml/src/ggml-rpc/privatelm_peer_filter.h b/local_plugins/llama_flutter_android/android/src/main/cpp/llama.cpp/ggml/src/ggml-rpc/privatelm_peer_filter.h
+new file mode 100644
+index 0000000..1bf5401
+--- /dev/null
++++ b/local_plugins/llama_flutter_android/android/src/main/cpp/llama.cpp/ggml/src/ggml-rpc/privatelm_peer_filter.h
+@@ -0,0 +1,60 @@
++// PrivateLM security patch: restricts who may use a cluster worker's RPC port.
++//
++// ggml's RPC server has no authentication, so anyone who can reach the port
++// could use this device's CPU/memory and exercise native parsing code. This
++// filter is applied to every accepted connection:
++//   1. Only peers on private/local IPv4 ranges are accepted (10/8,
++//      172.16/12, 192.168/16, 169.254/16, 127/8).
++//   2. The first accepted peer becomes the paired master for the lifetime
++//      of the worker. Later connections from any other address are refused.
++//      Stopping the worker ends its process, which clears the pairing.
++#pragma once
++
++#ifndef _WIN32
++#include <arpa/inet.h>
++#include <netinet/in.h>
++#include <cstdint>
++#include <mutex>
++
++namespace privatelm {
++
++inline bool is_private_ipv4(uint32_t host_order) {
++    const uint8_t a = (host_order >> 24) & 0xff;
++    const uint8_t b = (host_order >> 16) & 0xff;
++    if (a == 10) return true;                       // 10.0.0.0/8
++    if (a == 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
++    if (a == 192 && b == 168) return true;          // 192.168.0.0/16
++    if (a == 169 && b == 254) return true;          // 169.254.0.0/16
++    if (a == 127) return true;                      // loopback
++    return false;
++}
++
++// Returns true when the peer may use this worker; logs the reason otherwise.
++inline bool rpc_peer_allowed(const sockaddr_in & peer) {
++    static std::mutex mu;
++    static uint32_t paired = 0; // 0 = not paired yet
++
++    if (peer.sin_family != AF_INET) return false;
++    const uint32_t ip = ntohl(peer.sin_addr.s_addr);
++    char text[INET_ADDRSTRLEN] = "?";
++    inet_ntop(AF_INET, &peer.sin_addr, text, sizeof(text));
++
++    if (!is_private_ipv4(ip)) {
++        GGML_LOG_WARN("RPC refused %s: not a private network address\n", text);
++        return false;
++    }
++    std::lock_guard<std::mutex> lock(mu);
++    if (paired == 0) {
++        paired = ip;
++        GGML_LOG_INFO("RPC paired with master %s\n", text);
++        return true;
++    }
++    if (paired != ip) {
++        GGML_LOG_WARN("RPC refused %s: worker is paired with another master\n", text);
++        return false;
++    }
++    return true;
++}
++
++} // namespace privatelm
++#endif
+diff --git a/local_plugins/llama_flutter_android/android/src/main/cpp/llama.cpp/ggml/src/ggml-rpc/transport.cpp b/local_plugins/llama_flutter_android/android/src/main/cpp/llama.cpp/ggml/src/ggml-rpc/transport.cpp
+index 0d8cf9b..7b67ea0 100644
+--- a/local_plugins/llama_flutter_android/android/src/main/cpp/llama.cpp/ggml/src/ggml-rpc/transport.cpp
++++ b/local_plugins/llama_flutter_android/android/src/main/cpp/llama.cpp/ggml/src/ggml-rpc/transport.cpp
+@@ -1,5 +1,6 @@
+ #include "transport.h"
+ #include "ggml-impl.h"
++#include "privatelm_peer_filter.h"
+ 
+ #ifdef _WIN32
+ #  define WIN32_LEAN_AND_MEAN
+@@ -645,13 +646,24 @@ socket_ptr socket_t::accept() {
+ #ifndef _WIN32
+     // PrivateLM patch: log the client's address so the app can show which
+     // master a cluster worker is serving.
++    // PrivateLM security patch: refuse peers outside private networks and
++    // any peer other than the first (paired) master. Refused connections are
++    // closed and the server keeps waiting for the paired master.
+     sockaddr_in peer = {};
+     socklen_t peer_len = sizeof(peer);
+-    auto client_socket_fd = ::accept(pimpl->fd, (sockaddr *)&peer, &peer_len);
+-    if (is_valid_fd(client_socket_fd)) {
+-        char ip[INET_ADDRSTRLEN] = "?";
+-        inet_ntop(AF_INET, &peer.sin_addr, ip, sizeof(ip));
+-        GGML_LOG_INFO("RPC client connected: %s\n", ip);
++    sockfd_t client_socket_fd;
++    while (true) {
++        peer = {};
++        peer_len = sizeof(peer);
++        client_socket_fd = ::accept(pimpl->fd, (sockaddr *)&peer, &peer_len);
++        if (!is_valid_fd(client_socket_fd)) break;
++        if (privatelm::rpc_peer_allowed(peer)) {
++            char ip[INET_ADDRSTRLEN] = "?";
++            inet_ntop(AF_INET, &peer.sin_addr, ip, sizeof(ip));
++            GGML_LOG_INFO("RPC client connected: %s\n", ip);
++            break;
++        }
++        close(client_socket_fd);
+     }
+ #else
+     auto client_socket_fd = ::accept(pimpl->fd, NULL, NULL);
+diff --git a/local_plugins/llama_flutter_android/ios/llama_cpp_src/ggml/src/ggml-rpc/ggml-rpc.cpp b/local_plugins/llama_flutter_android/ios/llama_cpp_src/ggml/src/ggml-rpc/ggml-rpc.cpp
+index 167531c..41e98f8 100644
+--- a/local_plugins/llama_flutter_android/ios/llama_cpp_src/ggml/src/ggml-rpc/ggml-rpc.cpp
++++ b/local_plugins/llama_flutter_android/ios/llama_cpp_src/ggml/src/ggml-rpc/ggml-rpc.cpp
+@@ -1,5 +1,6 @@
+ #include "ggml-rpc.h"
+ #include "ggml-impl.h"
++#include "privatelm_peer_filter.h"
+ #include "ggml-backend-impl.h"
+ #include "ggml-cpp.h"
+ 
+@@ -455,7 +456,21 @@ static std::shared_ptr<socket_t> socket_connect(const char * host, int port) {
+ }
+ 
+ static std::shared_ptr<socket_t> socket_accept(sockfd_t srv_sockfd) {
++#ifndef _WIN32
++    // PrivateLM security patch: only private-network peers, and only the
++    // first (paired) master; refused connections are closed.
++    sockfd_t client_socket_fd;
++    while (true) {
++        sockaddr_in peer = {};
++        socklen_t peer_len = sizeof(peer);
++        client_socket_fd = accept(srv_sockfd, (sockaddr *)&peer, &peer_len);
++        if (client_socket_fd < 0) break;
++        if (privatelm::rpc_peer_allowed(peer)) break;
++        close(client_socket_fd);
++    }
++#else
+     auto client_socket_fd = accept(srv_sockfd, NULL, NULL);
++#endif
+     auto client_socket = make_socket(client_socket_fd);
+     if (client_socket == nullptr) {
+         return nullptr;
+diff --git a/local_plugins/llama_flutter_android/ios/llama_cpp_src/ggml/src/ggml-rpc/privatelm_peer_filter.h b/local_plugins/llama_flutter_android/ios/llama_cpp_src/ggml/src/ggml-rpc/privatelm_peer_filter.h
+new file mode 100644
+index 0000000..1bf5401
+--- /dev/null
++++ b/local_plugins/llama_flutter_android/ios/llama_cpp_src/ggml/src/ggml-rpc/privatelm_peer_filter.h
+@@ -0,0 +1,60 @@
++// PrivateLM security patch: restricts who may use a cluster worker's RPC port.
++//
++// ggml's RPC server has no authentication, so anyone who can reach the port
++// could use this device's CPU/memory and exercise native parsing code. This
++// filter is applied to every accepted connection:
++//   1. Only peers on private/local IPv4 ranges are accepted (10/8,
++//      172.16/12, 192.168/16, 169.254/16, 127/8).
++//   2. The first accepted peer becomes the paired master for the lifetime
++//      of the worker. Later connections from any other address are refused.
++//      Stopping the worker ends its process, which clears the pairing.
++#pragma once
++
++#ifndef _WIN32
++#include <arpa/inet.h>
++#include <netinet/in.h>
++#include <cstdint>
++#include <mutex>
++
++namespace privatelm {
++
++inline bool is_private_ipv4(uint32_t host_order) {
++    const uint8_t a = (host_order >> 24) & 0xff;
++    const uint8_t b = (host_order >> 16) & 0xff;
++    if (a == 10) return true;                       // 10.0.0.0/8
++    if (a == 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
++    if (a == 192 && b == 168) return true;          // 192.168.0.0/16
++    if (a == 169 && b == 254) return true;          // 169.254.0.0/16
++    if (a == 127) return true;                      // loopback
++    return false;
++}
++
++// Returns true when the peer may use this worker; logs the reason otherwise.
++inline bool rpc_peer_allowed(const sockaddr_in & peer) {
++    static std::mutex mu;
++    static uint32_t paired = 0; // 0 = not paired yet
++
++    if (peer.sin_family != AF_INET) return false;
++    const uint32_t ip = ntohl(peer.sin_addr.s_addr);
++    char text[INET_ADDRSTRLEN] = "?";
++    inet_ntop(AF_INET, &peer.sin_addr, text, sizeof(text));
++
++    if (!is_private_ipv4(ip)) {
++        GGML_LOG_WARN("RPC refused %s: not a private network address\n", text);
++        return false;
++    }
++    std::lock_guard<std::mutex> lock(mu);
++    if (paired == 0) {
++        paired = ip;
++        GGML_LOG_INFO("RPC paired with master %s\n", text);
++        return true;
++    }
++    if (paired != ip) {
++        GGML_LOG_WARN("RPC refused %s: worker is paired with another master\n", text);
++        return false;
++    }
++    return true;
++}
++
++} // namespace privatelm
++#endif
+diff --git a/pubspec.yaml b/pubspec.yaml
+index f9153ce..ebd1fd5 100644
+--- a/pubspec.yaml
++++ b/pubspec.yaml
+@@ -16,6 +16,8 @@ dependencies:
+   # Persistent Storage
+   hive: ^2.2.3
+   hive_flutter: ^1.1.0
++  flutter_secure_storage: ^9.2.4
++  crypto: ^3.0.6
+ 
+   # Local AI Inference (Android)
+   llama_flutter_android: ^0.2.0
+@@ -34,7 +36,6 @@ dependencies:
+ 
+   # Firebase (Push Updates)
+   firebase_core: ^3.8.0
+-  firebase_messaging: ^15.1.0
+ 
+   # File System & Permissions
+   path_provider: ^2.1.0
+@@ -56,7 +57,6 @@ dependencies:
+   flutter_background_service: ^5.0.5
+   flutter_local_notifications: ^17.0.0
+   file_picker: ^11.0.2
+-  flutter_inappwebview: ^6.1.5
+   image: ^4.8.0
+   flutter_litert_lm:
+     path: local_plugins/flutter_litert_lm
+-- 
+2.43.0
+
