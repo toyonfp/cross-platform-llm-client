@@ -41,7 +41,10 @@ jobs:
 
       - uses: subosito/flutter-action@v2
         with:
+          # Pinned: the newest Flutter requires a newer Gradle than this
+          # project ships with. 3.38 is what the project's lock file targets.
           channel: stable
+          flutter-version: 3.38.x
           cache: true
 
       - name: Configure release signing
