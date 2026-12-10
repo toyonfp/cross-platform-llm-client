@@ -24,6 +24,8 @@ jobs:
         with:
           ref: 8a5f3b0c0ca8c2108b76ac9619fe5faf6a6a098e
           fetch-depth: 0
+          # The image-generation engine (stable-diffusion.cpp) is a submodule.
+          submodules: recursive
 
       - name: Apply the security patch
         run: |
