@@ -72,8 +72,26 @@ jobs:
           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
+          # Strip stray spaces/newlines that pasting can add.
+          trim() { printf '%s' "$1" | tr -d '\r\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'; }
+          STORE_PASSWORD="$(trim "$STORE_PASSWORD")"
+          KEY_ALIAS="$(trim "$KEY_ALIAS")"
+          KEY_PASSWORD="$(trim "$KEY_PASSWORD")"
           if [ -n "$KEYSTORE_B64" ]; then
-            echo "$KEYSTORE_B64" | base64 -d > android/app/release.jks
+            printf '%s' "$KEYSTORE_B64" | tr -d ' \r\n' | base64 -d > android/app/release.jks
+            # Fail fast (before the 15-minute compile) and say which secret is wrong.
+            echo "Keystore size: $(stat -c %s android/app/release.jks) bytes (expected 4318)"
+            echo "Keystore password length: ${#STORE_PASSWORD} (expected 32)"
+            echo "Key password length: ${#KEY_PASSWORD} (expected 32)"
+            echo "Alias length: ${#KEY_ALIAS} (expected 9)"
+            if ! keytool -list -keystore android/app/release.jks -storepass "$STORE_PASSWORD" -alias "$KEY_ALIAS" > /dev/null 2>&1; then
+              echo "::error::The signing secrets don't open the keystore. Compare the sizes/lengths above with the expected values and re-enter the secret that differs."
+              exit 1
+            fi
+            if [ "$STORE_PASSWORD" != "$KEY_PASSWORD" ]; then
+              echo "::error::ANDROID_KEY_PASSWORD differs from ANDROID_KEYSTORE_PASSWORD; they must be the same value."
+              exit 1
+            fi
             {
               echo "storeFile=release.jks"
               echo "storePassword=$STORE_PASSWORD"
