@@ -29,8 +29,10 @@ jobs:
         run: |
           git fetch origin "${{ github.ref_name }}"
           git show FETCH_HEAD:privatelm-security-hardening.patch > "$RUNNER_TEMP/hardening.patch"
-          git -c user.name=ci -c user.email=ci@example.invalid am "$RUNNER_TEMP/hardening.patch"
-          git log --oneline -2
+          # git apply (not git am): one patched file has Windows line endings,
+          # which git am strips from the patch and then fails to match.
+          git apply --whitespace=nowarn "$RUNNER_TEMP/hardening.patch"
+          git status --short | head -40
 
       - uses: actions/setup-java@v4
         with:
