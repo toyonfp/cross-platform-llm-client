@@ -47,6 +47,22 @@ jobs:
           flutter-version: 3.38.x
           cache: true
 
+      # The Android NDK's shader compiler is too old for this project's GPU
+      # shaders; the project looks for a newer one in /usr/local/bin.
+      - name: Install a modern glslc (shader compiler)
+        run: |
+          BREW=/home/linuxbrew/.linuxbrew/bin/brew
+          if [ -x "$BREW" ]; then
+            "$BREW" install shaderc
+            sudo ln -sf "$("$BREW" --prefix)/bin/glslc" /usr/local/bin/glslc
+          else
+            curl -fsSL -o "$RUNNER_TEMP/vulkan-sdk.tar.xz" https://sdk.lunarg.com/sdk/download/latest/linux/vulkan-sdk.tar.xz
+            mkdir -p "$RUNNER_TEMP/vulkan-sdk"
+            tar -xJf "$RUNNER_TEMP/vulkan-sdk.tar.xz" -C "$RUNNER_TEMP/vulkan-sdk"
+            sudo ln -sf "$(find "$RUNNER_TEMP/vulkan-sdk" -type f -name glslc | head -1)" /usr/local/bin/glslc
+          fi
+          /usr/local/bin/glslc --version
+
       - name: Configure release signing
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
