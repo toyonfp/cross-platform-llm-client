@@ -1,0 +1,53 @@
+# Publishes the APKs from a finished "Apply patch and build hardened APK" run
+# as a permanent, public GitHub Release with checksums.
+name: Publish hardened release
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "Build run to publish (the number in the run's URL)"
+        required: true
+        default: "48661920801"
+      tag:
+        description: "Release tag"
+        required: true
+        default: "v1.0.7-hardened.1"
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUN_ID: ${{ inputs.run_id }}
+      TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download the build's APKs
+        run: gh run download "$RUN_ID" --name privatelm-hardened-apk --dir dist --repo "$GITHUB_REPOSITORY"
+
+      - name: Rename and checksum
+        working-directory: dist
+        run: |
+          ls -la
+          mv app-arm64-v8a-release.apk PrivateLM-hardened-arm64-v8a.apk
+          mv app-armeabi-v7a-release.apk PrivateLM-hardened-armeabi-v7a.apk
+          sha256sum PrivateLM-hardened-*.apk | tee SHA256SUMS.txt
+
+      - name: Create the release
+        run: |
+          gh release create "$TAG" \
+            dist/PrivateLM-hardened-arm64-v8a.apk \
+            dist/PrivateLM-hardened-armeabi-v7a.apk \
+            dist/SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "PrivateLM 1.0.7 — security-hardened ($TAG)" \
+            --notes-file RELEASE_NOTES.md \
+            --latest
