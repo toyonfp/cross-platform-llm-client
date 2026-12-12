@@ -1,6 +1,6 @@
-From c1eca3c697ba8790276defddf8fd270b465c539a Mon Sep 17 00:00:00 2001
+From 404ec04ab5be79d9a912835534528224d33a3771 Mon Sep 17 00:00:00 2001
 From: PrivateLM security patch <noreply@anthropic.com>
-Date: Thu, 5 Nov 2026 20:43:57 -0800
+Date: Fri, 11 Dec 2026 17:00:46 -0800
 Subject: [PATCH] Security hardening: opt-in crash reports, encrypted storage,
  cluster peer pairing, verified updates
 
@@ -9,14 +9,15 @@ Subject: [PATCH] Security hardening: opt-in crash reports, encrypted storage,
 - Android cloud backup and device transfer disabled for app data
 - Cluster worker RPC accepts only private-network peers and locks to the first master
 - In-app updates verified against GitHub's SHA-256 asset digest and repo download URL
+- In-app updater now checks this fork's releases (toyonfp/cross-platform-llm-client); version bumped to 1.0.8 so 1.0.7 installs are offered this build
 - Local API server requires a key by default
 - Removed boot auto-launch, all-files access, unused ExecutionService, firebase_messaging and flutter_inappwebview
 - Size limits for PDF/DOCX extraction (zip-bomb protection)
 - iOS cleartext HTTP limited to local networks
 - README privacy table
 
-Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
-Claude-Session: https://claude.ai/code/session_011Wy98dEidcxJhuWS8BrSQH
+Co-Authored-By: Claude Fable 5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_011Wy98e7ngqkBuSVxN5m1Zo
 ---
  .github/workflows/build-hardened-apk.yml      | 72 ++++++++++++++++
  README.md                                     | 16 +++-
@@ -26,7 +27,7 @@ Claude-Session: https://claude.ai/code/session_011Wy98dEidcxJhuWS8BrSQH
  ios/Runner/Info.plist                         |  5 +-
  lib/controllers/server_controller.dart        |  2 +-
  lib/controllers/settings_controller.dart      | 15 ++++
- lib/core/constants.dart                       |  2 +
+ lib/core/constants.dart                       |  7 +-
  lib/services/crash_reporting_service.dart     | 55 ++++++++++++-
  lib/services/document_extractor_service.dart  | 22 ++++-
  lib/services/execution_service.dart           | 82 -------------------
@@ -38,8 +39,8 @@ Claude-Session: https://claude.ai/code/session_011Wy98dEidcxJhuWS8BrSQH
  .../llama.cpp/ggml/src/ggml-rpc/transport.cpp | 22 +++--
  .../ggml/src/ggml-rpc/ggml-rpc.cpp            | 15 ++++
  .../ggml/src/ggml-rpc/privatelm_peer_filter.h | 60 ++++++++++++++
- pubspec.yaml                                  |  4 +-
- 21 files changed, 500 insertions(+), 140 deletions(-)
+ pubspec.yaml                                  |  6 +-
+ 21 files changed, 505 insertions(+), 142 deletions(-)
  create mode 100644 .github/workflows/build-hardened-apk.yml
  delete mode 100644 android/app/src/main/kotlin/com/orailnoor/privatelm/BootReceiver.kt
  create mode 100644 android/app/src/main/res/xml/data_extraction_rules.xml
@@ -364,10 +365,10 @@ index 01f2d08..e628b52 100644
      final clamped = value.clamp(0.8, 1.4);
      fontScale.value = clamped;
 diff --git a/lib/core/constants.dart b/lib/core/constants.dart
-index 4cb8e2a..9fff044 100644
+index 4cb8e2a..59d1eaa 100644
 --- a/lib/core/constants.dart
 +++ b/lib/core/constants.dart
-@@ -54,6 +54,8 @@ class AppConstants {
+@@ -54,13 +54,18 @@ class AppConstants {
    static const String keyMaxTokens = 'max_tokens';
    static const String keyContextSize = 'context_size';
    static const String keyHapticsEnabled = 'haptics_enabled';
@@ -376,6 +377,17 @@ index 4cb8e2a..9fff044 100644
    static const String keyAutoUpdateCheck = 'auto_update_check';
    static const String keyLastUpdateCheck = 'last_update_check';
    static const String keyLastUpdatePrompt = 'last_update_prompt';
+   static const String keySkippedUpdateVersion = 'skipped_update_version';
+ 
+   /// GitHub repository whose releases ship the Android APKs.
+-  static const String githubRepo = 'orailnoor/cross-platform-llm-client';
++  /// Where the in-app updater looks for new APKs. This hardened fork checks
++  /// its own releases: upstream's APKs are signed with a different key and
++  /// would not install over this build anyway.
++  static const String githubRepo = 'toyonfp/cross-platform-llm-client';
+   static const String keyServerApiKey = 'server_api_key';
+   static const String keyServerUseApiKey = 'server_use_api_key';
+   static const String keyServerAllowNetwork = 'server_allow_network';
 diff --git a/lib/services/crash_reporting_service.dart b/lib/services/crash_reporting_service.dart
 index 48b1aa8..81f2f30 100644
 --- a/lib/services/crash_reporting_service.dart
@@ -1035,9 +1047,18 @@ index 0000000..1bf5401
 +} // namespace privatelm
 +#endif
 diff --git a/pubspec.yaml b/pubspec.yaml
-index f9153ce..ebd1fd5 100644
+index f9153ce..5af2486 100644
 --- a/pubspec.yaml
 +++ b/pubspec.yaml
+@@ -1,7 +1,7 @@
+ name: privatelm
+ description: AI Chat — Local/Cloud LLM Assistant
+ publish_to: "none"
+-version: 1.0.7+7
++version: 1.0.8+8
+ 
+ environment:
+   sdk: ">=3.3.0 <4.0.0"
 @@ -16,6 +16,8 @@ dependencies:
    # Persistent Storage
    hive: ^2.2.3
